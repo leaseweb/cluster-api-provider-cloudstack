@@ -19,7 +19,7 @@ include $(REPO_ROOT)/common.mk
 #
 # Go.
 #
-GO_VERSION ?= 1.26.10
+GO_VERSION ?= 1.26.12
 
 # Ensure correct toolchain is used
 GOTOOLCHAIN = go$(GO_VERSION)
