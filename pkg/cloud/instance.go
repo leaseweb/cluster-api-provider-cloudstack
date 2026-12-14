@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
@@ -202,8 +203,24 @@ func (c *client) CreateVMInstance(csMachine *infrav1.CloudStackMachine, capiMach
 	return c.GetVMInstanceByID(response.Id)
 }
 
-// nodeAddressesFromNics returns the IPv4 and, if the network has one, the IPv6 address of
-// the default NIC, IPv4 first.
+// linkLocalFromMAC derives the IPv6 link-local address of a NIC from its MAC address:
+// fe80::/64 plus the modified EUI-64 interface identifier (RFC 4291). CloudStack does not
+// report this address, the guest forms it. Returns "" for anything but a 48-bit MAC.
+func linkLocalFromMAC(mac string) string {
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+
+	return net.IP{
+		0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		hw[0] ^ 0x02, hw[1], hw[2], 0xff, 0xfe, hw[3], hw[4], hw[5],
+	}.String()
+}
+
+// nodeAddressesFromNics returns the addresses of the default NIC: IPv4, the IPv6 address
+// if the network has one, and the IPv6 link-local address derived from the MAC, in that
+// order.
 func nodeAddressesFromNics(nics []cloudstack.Nic) []corev1.NodeAddress {
 	addresses := []corev1.NodeAddress{}
 	for _, nic := range nics {
@@ -215,6 +232,9 @@ func nodeAddressesFromNics(nics []cloudstack.Nic) []corev1.NodeAddress {
 		}
 		if nic.Ip6address != "" {
 			addresses = append(addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: nic.Ip6address})
+		}
+		if linkLocal := linkLocalFromMAC(nic.Macaddress); linkLocal != "" {
+			addresses = append(addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: linkLocal})
 		}
 	}
 

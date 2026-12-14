@@ -916,8 +916,10 @@ var _ = Describe("Instance", func() {
 
 	Context("when reading the addresses of a VM instance", func() {
 		const (
-			nicIPv4 = "10.0.0.10"
-			nicIPv6 = "2001:db8::1c00:a1ff:fe00:2a"
+			nicIPv4      = "10.0.0.10"
+			nicIPv6      = "2001:db8::1c00:a1ff:fe00:2a"
+			nicMAC       = "1e:00:a1:00:00:2a"
+			nicLinkLocal = "fe80::1c00:a1ff:fe00:2a"
 		)
 
 		It("reports the IPv4 and the IPv6 address of the default NIC, in that order", func() {
@@ -952,6 +954,61 @@ var _ = Describe("Instance", func() {
 			Ω(addresses).Should(Equal([]corev1.NodeAddress{
 				{Type: corev1.NodeInternalIP, Address: nicIPv4},
 				{Type: corev1.NodeInternalIP, Address: nicIPv6},
+			}))
+		})
+
+		It("appends the link-local address derived from the MAC address", func() {
+			addresses, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{
+				Nic: []cloudstack.Nic{
+					{Isdefault: true, Ipaddress: nicIPv4, Ip6address: nicIPv6, Macaddress: nicMAC},
+				},
+			})
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				{Type: corev1.NodeInternalIP, Address: nicIPv6},
+				{Type: corev1.NodeInternalIP, Address: nicLinkLocal},
+			}))
+		})
+
+		It("reports the link-local address on an IPv4-only network", func() {
+			addresses, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{
+				Nic: []cloudstack.Nic{{Isdefault: true, Ipaddress: nicIPv4, Macaddress: nicMAC}},
+			})
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				{Type: corev1.NodeInternalIP, Address: nicLinkLocal},
+			}))
+		})
+
+		It("reports no link-local address when the MAC address is not a 48-bit MAC", func() {
+			for _, mac := range []string{"", "nonsense", "1e:00:a1:00:00", "1e:00:a1:00:00:2a:aa:bb"} {
+				addresses, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{
+					Nic: []cloudstack.Nic{{Isdefault: true, Ipaddress: nicIPv4, Macaddress: mac}},
+				})
+				Ω(err).ShouldNot(HaveOccurred())
+				Ω(addresses).Should(Equal([]corev1.NodeAddress{
+					{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				}), "MAC %q", mac)
+			}
+		})
+
+		It("keeps the link-local address when resolving the details from the VM metrics", func() {
+			vms.EXPECT().GetVirtualMachinesMetricByID(*dummies.CSMachine1.Spec.InstanceID, gomock.Any()).
+				Return(&cloudstack.VirtualMachinesMetric{
+					Id:        *dummies.CSMachine1.Spec.InstanceID,
+					Ipaddress: nicIPv4,
+					State:     cloud.InstanceStateRunning,
+					Nic: []cloudstack.Nic{
+						{Isdefault: true, Ipaddress: nicIPv4, Ip6address: nicIPv6, Macaddress: nicMAC},
+					},
+				}, 1, nil)
+			Ω(client.ResolveVMInstanceDetails(dummies.CSMachine1)).Should(Succeed())
+			Ω(dummies.CSMachine1.Status.Addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				{Type: corev1.NodeInternalIP, Address: nicIPv6},
+				{Type: corev1.NodeInternalIP, Address: nicLinkLocal},
 			}))
 		})
 
