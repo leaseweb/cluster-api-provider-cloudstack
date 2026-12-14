@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
+	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -421,6 +422,115 @@ func TestCloudStackMachineReconcilerIntegrationTests(t *testing.T) {
 
 			return false
 		}, timeout).Should(BeTrue())
+	})
+
+	t.Run("Should wait without a panic while the Cluster has not reported its infrastructure as provisioned", func(t *testing.T) {
+		g := NewWithT(t)
+
+		setup(t)
+		defer teardown()
+
+		ns, err := testEnv.CreateNamespace(ctx, fmt.Sprintf("integ-test-%s", util.RandomString(5)))
+		g.Expect(err).ToNot(HaveOccurred())
+		dummies.SetDummyVars(ns.Name)
+
+		// Create test objects
+		g.Expect(testEnv.Create(ctx, dummies.CAPICluster)).To(Succeed())
+		// Set CAPI cluster as owner of the CloudStackCluster.
+		dummies.CSCluster.OwnerReferences = append(dummies.CSCluster.OwnerReferences, metav1.OwnerReference{
+			Kind:       "Cluster",
+			APIVersion: clusterv1.GroupVersion.String(),
+			Name:       dummies.CAPICluster.Name,
+			UID:        types.UID("cluster-uid"),
+		})
+		dummies.CSCluster.Spec.FailureDomains = dummies.CSCluster.Spec.FailureDomains[:1]
+		dummies.CSCluster.Spec.FailureDomains[0].Name = dummies.CSFailureDomain1.Spec.Name
+		g.Expect(testEnv.Create(ctx, dummies.CSCluster)).To(Succeed())
+		g.Expect(testEnv.Create(ctx, dummies.ACSEndpointSecret1)).To(Succeed())
+		g.Expect(testEnv.Create(ctx, dummies.CSFailureDomain1)).To(Succeed())
+
+		// Point CAPI machine Bootstrap secret ref to dummy bootstrap secret.
+		dummies.CAPIMachine.Spec.Bootstrap.DataSecretName = &dummies.BootstrapSecret.Name
+		g.Expect(testEnv.Create(ctx, dummies.BootstrapSecret)).To(Succeed())
+
+		// Create CAPI and CS machines.
+		g.Expect(testEnv.Create(ctx, dummies.CAPIMachine)).To(Succeed())
+		g.Expect(testEnv.Create(ctx, dummies.CSMachine1)).To(Succeed())
+
+		// Fetch the CS Machine that was created.
+		key := client.ObjectKey{Namespace: ns.Name, Name: dummies.CSMachine1.Name}
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, key, dummies.CSMachine1)
+		}, timeout).Should(Succeed())
+
+		// Set owner ref from CAPI machine to CS machine and patch back the CS machine.
+		g.Eventually(func() error {
+			ph, err := v1beta1patch.NewHelper(dummies.CSMachine1, testEnv.Client)
+			g.Expect(err).ToNot(HaveOccurred())
+			dummies.CSMachine1.OwnerReferences = append(dummies.CSMachine1.OwnerReferences, metav1.OwnerReference{
+				Kind:       "Machine",
+				APIVersion: clusterv1.GroupVersion.String(),
+				Name:       dummies.CAPIMachine.Name,
+				UID:        "uniqueness",
+			})
+			if dummies.CSMachine1.Labels == nil {
+				dummies.CSMachine1.Labels = map[string]string{}
+			}
+			dummies.CSMachine1.Labels[infrav1.FailureDomainLabelName] =
+				infrav1.FailureDomainHashedMetaName(dummies.CSMachine1.Spec.FailureDomainName, dummies.CAPICluster.Name)
+
+			return ph.Patch(ctx, dummies.CSMachine1, v1beta1patch.WithStatusObservedGeneration{})
+		}, timeout).Should(Succeed())
+
+		// Mark only the CloudStackCluster ready. This is the state between the CloudStackCluster becoming
+		// ready and the Cluster controller setting status.initialization.infrastructureProvisioned.
+		g.Eventually(func() error {
+			ph, err := v1beta1patch.NewHelper(dummies.CSCluster, testEnv.Client)
+			if err != nil {
+				return err
+			}
+			dummies.CSCluster.Status.Ready = true
+
+			return ph.Patch(ctx, dummies.CSCluster, v1beta1patch.WithStatusObservedGeneration{})
+		}, timeout).Should(Succeed())
+		g.Eventually(func() bool {
+			ref := &infrav1.CloudStackCluster{}
+			if err := testEnv.Get(ctx, client.ObjectKey{Namespace: dummies.CSCluster.Namespace, Name: dummies.CSCluster.Name}, ref); err != nil {
+				return false
+			}
+
+			return ref.Status.Ready
+		}, timeout).Should(BeTrue())
+
+		defer func() {
+			if err := recover(); err != nil {
+				g.Fail(FailMessage(err))
+			}
+			g.Expect(testEnv.Cleanup(dummies.CAPICluster, dummies.CSCluster, dummies.ACSEndpointSecret1, dummies.CSFailureDomain1, dummies.BootstrapSecret, dummies.CAPIMachine, dummies.CSMachine1, ns)).To(Succeed())
+		}()
+
+		result, err := reconciler.Reconcile(ctx, ctrl.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: ns.Name,
+				Name:      dummies.CSMachine1.Name,
+			},
+		})
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(BeZero())
+
+		// The machine reports that it is waiting for the cluster infrastructure.
+		g.Eventually(func() string {
+			machine := &infrav1.CloudStackMachine{}
+			if err := testEnv.Get(ctx, key, machine); err != nil {
+				return ""
+			}
+			condition := v1beta1conditions.Get(machine, infrav1.InstanceReadyCondition)
+			if condition == nil {
+				return ""
+			}
+
+			return condition.Reason
+		}, timeout).Should(Equal(infrav1.WaitingForClusterInfrastructureReason))
 	})
 }
 
