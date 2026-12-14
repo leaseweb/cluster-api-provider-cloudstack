@@ -190,6 +190,35 @@ var _ = Describe("User Credentials", func() {
 
 			Ω(client.ResolveAccount(&dummies.Account)).ShouldNot(Succeed())
 		})
+
+		// A user without access to listDomains gets this error. It names the account as
+		// "Account [{...}]" up to CloudStack 4.22 and by its name since 4.23.
+		for version, message := range map[string]string{
+			"up to 4.22": `CloudStack API error 432 (CSExceptionErrorCode: 9999): The API [listDomains] does not exist or is not available for the account Account [{"accountName":"user","id":3,"uuid":"00000000-0000-4000-8000-000000000003"}].`,
+			"4.23":       "CloudStack API error 432 (CSExceptionErrorCode: 9999): The API [listDomains] does not exist or is not available for the account user.",
+		} {
+			It("resolves the account of a user that may not list domains, CloudStack "+version, func() {
+				dsp := &csapi.ListDomainsParams{}
+				asp := &csapi.ListAccountsParams{}
+				ds.EXPECT().NewListDomainsParams().Return(dsp)
+				ds.EXPECT().ListDomains(dsp).Return(nil, errors.New(message))
+				as.EXPECT().NewListAccountsParams().Return(asp)
+				as.EXPECT().ListAccounts(asp).Return(&csapi.ListAccountsResponse{Count: 1, Accounts: []*csapi.Account{{
+					Id:   dummies.AccountID,
+					Name: dummies.AccountName,
+				}}}, nil)
+
+				Ω(client.ResolveAccount(&dummies.Account)).Should(Succeed())
+			})
+		}
+
+		It("fails when listing domains fails for another reason", func() {
+			dsp := &csapi.ListDomainsParams{}
+			ds.EXPECT().NewListDomainsParams().Return(dsp)
+			ds.EXPECT().ListDomains(dsp).Return(nil, fakeError)
+
+			Ω(client.ResolveAccount(&dummies.Account)).ShouldNot(Succeed())
+		})
 	})
 
 	Context("Get User from CloudStack", func() {

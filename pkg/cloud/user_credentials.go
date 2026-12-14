@@ -155,9 +155,11 @@ func (c *client) ResolveDomain(domain *Domain) error {
 
 // ResolveAccount resolves an account's information.
 func (c *client) ResolveAccount(account *Account) error {
-	// Resolve domain prior to any account resolution activity.
+	// Resolve domain prior to any account resolution activity. A user that may not list
+	// domains is tolerated. The message ends differently depending on the CloudStack
+	// version: "Account [{...}]" up to 4.22, the account name since 4.23.
 	if err := c.ResolveDomain(&account.Domain); err != nil &&
-		!strings.Contains(err.Error(), "The API [listDomains] does not exist or is not available for the account Account") {
+		!strings.Contains(err.Error(), "The API [listDomains] does not exist or is not available for the account") {
 		return pkgerrors.Wrapf(err, "resolving domain %s details", account.Domain.Name)
 	}
 
