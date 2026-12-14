@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
@@ -202,19 +203,51 @@ func (c *client) CreateVMInstance(csMachine *infrav1.CloudStackMachine, capiMach
 	return c.GetVMInstanceByID(response.Id)
 }
 
+// linkLocalFromMAC derives the IPv6 link-local address of a NIC from its MAC address:
+// fe80::/64 plus the modified EUI-64 interface identifier (RFC 4291). CloudStack does not
+// report this address, the guest forms it. Returns "" for anything but a 48-bit MAC.
+func linkLocalFromMAC(mac string) string {
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+
+	return net.IP{
+		0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		hw[0] ^ 0x02, hw[1], hw[2], 0xff, 0xfe, hw[3], hw[4], hw[5],
+	}.String()
+}
+
+// nodeAddressesFromNics returns the addresses of the default NIC: IPv4, the IPv6 address
+// if the network has one, and the IPv6 link-local address derived from the MAC, in that
+// order.
+func nodeAddressesFromNics(nics []cloudstack.Nic) []corev1.NodeAddress {
+	addresses := []corev1.NodeAddress{}
+	for _, nic := range nics {
+		if !nic.Isdefault {
+			continue
+		}
+		if nic.Ipaddress != "" {
+			addresses = append(addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: nic.Ipaddress})
+		}
+		if nic.Ip6address != "" {
+			addresses = append(addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: nic.Ip6address})
+		}
+		if linkLocal := linkLocalFromMAC(nic.Macaddress); linkLocal != "" {
+			addresses = append(addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: linkLocal})
+		}
+	}
+
+	return addresses
+}
+
 // GetInstanceAddresses returns the addresses of the default NIC of the VM instance.
 func (c *client) GetInstanceAddresses(vm *cloudstack.VirtualMachine) ([]corev1.NodeAddress, error) {
-	addresses := []corev1.NodeAddress{}
-	if len(vm.Nic) > 0 {
-		for _, nic := range vm.Nic {
-			if nic.Isdefault && nic.Ipaddress != "" {
-				addresses = append(addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: nic.Ipaddress})
-			}
-		}
-	} else {
-		return addresses, pkgerrors.New("instance does not have any NIC (yet)")
+	if len(vm.Nic) == 0 {
+		return []corev1.NodeAddress{}, pkgerrors.New("instance does not have any NIC (yet)")
 	}
-	return addresses, nil
+
+	return nodeAddressesFromNics(vm.Nic), nil
 }
 
 // Set infrastructure spec and status from the CloudStack API's virtual machine metrics type.
@@ -222,7 +255,13 @@ func setMachineDataFromVMMetrics(vmResponse *cloudstack.VirtualMachinesMetric, c
 	csMachine.Spec.ProviderID = ptr.To("cloudstack:///" + vmResponse.Id)
 	// InstanceID is later used as required parameter to destroy VM.
 	csMachine.Spec.InstanceID = ptr.To(vmResponse.Id)
-	csMachine.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: vmResponse.Ipaddress}}
+	// The Ipaddress field of the metrics response is the primary IPv4 only. Take the
+	// addresses from the NICs and fall back to it when the response has none.
+	if addresses := nodeAddressesFromNics(vmResponse.Nic); len(addresses) > 0 {
+		csMachine.Status.Addresses = addresses
+	} else {
+		csMachine.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: vmResponse.Ipaddress}}
+	}
 	newInstanceState := vmResponse.State
 	if newInstanceState != csMachine.Status.InstanceState || (newInstanceState != "" && csMachine.Status.InstanceStateLastUpdated.IsZero()) {
 		csMachine.Status.InstanceState = newInstanceState
