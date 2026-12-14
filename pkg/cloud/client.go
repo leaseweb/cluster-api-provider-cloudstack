@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -343,26 +344,34 @@ func GetClientCacheTTL(clientConfig *corev1.ConfigMap) time.Duration {
 type ClientOption func(*client) error
 
 // WithProject takes either a project name or ID and sets the project ID parameter in the user object.
+// It returns an error if the cloud config already set a different project.
 func WithProject(project string) ClientOption {
 	return func(c *client) error {
 		if c == nil || c.user == nil {
 			return pkgerrors.New("cannot create client with nil user")
 		}
 
-		// project arg empty or project ID already set through cloud config.
-		if project == "" || c.user.Project.ID != "" {
+		if project == "" {
 			return nil
 		}
 
+		projectID := project
 		if !cloudstack.IsID(project) {
 			id, _, err := c.cs.Project.GetProjectID(project)
 			if err != nil {
 				return err
 			}
-			project = id
+			projectID = id
 		}
 
-		c.user.Project.ID = project
+		// Using the project of the cloud config instead would place the resources in a
+		// project the caller did not ask for, without any error.
+		if c.user.Project.ID != "" && !strings.EqualFold(c.user.Project.ID, projectID) {
+			return pkgerrors.Errorf("project %s (%s) does not match project-id %s of the cloud config",
+				project, projectID, c.user.Project.ID)
+		}
+
+		c.user.Project.ID = projectID
 
 		return nil
 	}
