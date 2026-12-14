@@ -180,7 +180,50 @@ func NewClientFromYamlPath(confPath string, secretName string, options ...Client
 }
 
 // NewClientFromConf creates a new Cloud Client form a map of strings to strings.
+//
+// Only the part that depends on the credentials is cached. The options are applied to a
+// copy of it, see withOptions.
 func NewClientFromConf(conf Config, clientConfig *corev1.ConfigMap, options ...ClientOption) (Client, error) {
+	base, err := baseClientFromConf(conf, clientConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	return base.withOptions(options...)
+}
+
+// withOptions returns a copy of the client with the given options applied.
+//
+// The cached client is shared by every failure domain that uses the same credentials.
+// Applying the options to it, or returning it before they ran, binds all of them to the
+// project of the first caller. User has no reference types, so the value copy is complete.
+func (c *client) withOptions(options ...ClientOption) (Client, error) {
+	user := *c.user
+
+	// Start from the project of the cloud config: WithProject does not overwrite a project
+	// that is already set.
+	user.Project = Project{ID: c.config.ProjectID}
+
+	clone := *c
+	clone.user = &user
+
+	for _, fn := range options {
+		if err := fn(&clone); err != nil {
+			return nil, err
+		}
+	}
+
+	// Resolve the project on the copy. A project that does not exist fails here.
+	if err := clone.ResolveProject(clone.user); err != nil {
+		return nil, pkgerrors.Wrapf(err, "resolving project %s details", clone.user.Project.ID)
+	}
+
+	return &clone, nil
+}
+
+// baseClientFromConf returns the client that depends on the credentials alone, from the
+// cache if present. The returned client is shared and must not be modified.
+func baseClientFromConf(conf Config, clientConfig *corev1.ConfigMap) (*client, error) {
 	cacheMutex.Lock()
 	defer cacheMutex.Unlock()
 
@@ -226,11 +269,6 @@ func NewClientFromConf(conf Config, clientConfig *corev1.ConfigMap, options ...C
 	}
 
 	c.user = user
-	for _, fn := range options {
-		if err := fn(c); err != nil {
-			return nil, err
-		}
-	}
 
 	if found, err := c.GetUserWithKeys(user); err != nil {
 		return nil, err

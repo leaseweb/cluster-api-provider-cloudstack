@@ -115,12 +115,19 @@ type clientScope struct {
 	projectID string
 }
 
-func getScopeCacheKey(clientConfig cloud.Config) string {
-	return fmt.Sprintf("%d", HashConfig(clientConfig))
+// getScopeCacheKey derives the cache key for a client scope.
+//
+// The cached scope holds a client bound to the project resolved for one failure domain,
+// so everything that selects the project is part of the key. The UID covers a failure
+// domain that is deleted and created again under the same name: the spec is identical,
+// but CloudStack has a new project with a new ID behind it.
+func getScopeCacheKey(clientConfig cloud.Config, fd *infrav1.CloudStackFailureDomain) string {
+	return fmt.Sprintf("%d|%s|%s|%s|%s",
+		HashConfig(clientConfig), fd.UID, fd.Spec.Project, fd.Spec.Domain, fd.Spec.Account)
 }
 
 func NewClientScope(cache *cache.LRUExpireCache, fd *infrav1.CloudStackFailureDomain, cloudConfig cloud.Config, clientConfig *corev1.ConfigMap) (scope Scope, err error) {
-	key := getScopeCacheKey(cloudConfig)
+	key := getScopeCacheKey(cloudConfig, fd)
 
 	if scope, found := cache.Get(key); found {
 		return scope.(Scope), nil
