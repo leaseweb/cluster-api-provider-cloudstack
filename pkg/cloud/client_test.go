@@ -38,6 +38,7 @@ var _ = Describe("Client", func() {
 		us         *cloudstack.MockUserServiceIface
 		ds         *cloudstack.MockDomainServiceIface
 		as         *cloudstack.MockAccountServiceIface
+		ps         *cloudstack.MockProjectServiceIface
 	)
 
 	BeforeEach(func() {
@@ -46,6 +47,7 @@ var _ = Describe("Client", func() {
 		us = mockClient.User.(*cloudstack.MockUserServiceIface)
 		ds = mockClient.Domain.(*cloudstack.MockDomainServiceIface)
 		as = mockClient.Account.(*cloudstack.MockAccountServiceIface)
+		ps = mockClient.Project.(*cloudstack.MockProjectServiceIface)
 	})
 
 	AfterEach(func() {
@@ -181,6 +183,33 @@ var _ = Describe("Client", func() {
 			result1, _ := cloud.NewClientFromConf(config1, clientConfig)
 			result2, _ := cloud.NewClientFromConf(config2, clientConfig)
 			Ω(result1).Should(Equal(result2))
+		})
+
+		It("Applies the options to a client served from the cache", func() {
+			const (
+				projectA = "0a000000-0000-4000-8000-000000000001"
+				projectB = "0b000000-0000-4000-8000-000000000002"
+			)
+			ps.EXPECT().NewListProjectsParams().DoAndReturn(func() *cloudstack.ListProjectsParams {
+				return &cloudstack.ListProjectsParams{}
+			}).AnyTimes()
+			ps.EXPECT().ListProjects(gomock.Any()).DoAndReturn(
+				func(p *cloudstack.ListProjectsParams) (*cloudstack.ListProjectsResponse, error) {
+					id, _ := p.GetId()
+
+					return &cloudstack.ListProjectsResponse{Count: 1, Projects: []*cloudstack.Project{{Id: id}}}, nil
+				}).AnyTimes()
+
+			config := cloud.Config{
+				APIUrl: "http://5.5.5.5",
+			}
+			resultA, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject(projectA))
+			Ω(err).ShouldNot(HaveOccurred())
+			resultB, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject(projectB))
+			Ω(err).ShouldNot(HaveOccurred())
+
+			Ω(resultA.GetUser().Project.ID).Should(Equal(projectA))
+			Ω(resultB.GetUser().Project.ID).Should(Equal(projectB))
 		})
 	})
 })
