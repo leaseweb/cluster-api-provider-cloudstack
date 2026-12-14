@@ -180,7 +180,50 @@ func NewClientFromYamlPath(confPath string, secretName string, options ...Client
 }
 
 // NewClientFromConf creates a new Cloud Client form a map of strings to strings.
+//
+// Only the part that depends on the credentials is cached. The options are applied to a
+// copy of it, see withOptions.
 func NewClientFromConf(conf Config, clientConfig *corev1.ConfigMap, options ...ClientOption) (Client, error) {
+	base, err := baseClientFromConf(conf, clientConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	return base.withOptions(options...)
+}
+
+// withOptions returns a copy of the client with the given options applied.
+//
+// The cached client is shared by every failure domain that uses the same credentials.
+// Applying the options to it, or returning it before they ran, binds all of them to the
+// project of the first caller. User has no reference types, so the value copy is complete.
+func (c *client) withOptions(options ...ClientOption) (Client, error) {
+	user := *c.user
+
+	// Start from the project of the cloud config: WithProject does not overwrite a project
+	// that is already set.
+	user.Project = Project{ID: c.config.ProjectID}
+
+	clone := *c
+	clone.user = &user
+
+	for _, fn := range options {
+		if err := fn(&clone); err != nil {
+			return nil, err
+		}
+	}
+
+	// Resolve the project on the copy. A project that does not exist fails here.
+	if err := clone.ResolveProject(clone.user); err != nil {
+		return nil, pkgerrors.Wrapf(err, "resolving project %s details", clone.user.Project.ID)
+	}
+
+	return &clone, nil
+}
+
+// baseClientFromConf returns the client that depends on the credentials alone, from the
+// cache if present. The returned client is shared and must not be modified.
+func baseClientFromConf(conf Config, clientConfig *corev1.ConfigMap) (*client, error) {
 	cacheMutex.Lock()
 	defer cacheMutex.Unlock()
 
@@ -226,11 +269,6 @@ func NewClientFromConf(conf Config, clientConfig *corev1.ConfigMap, options ...C
 	}
 
 	c.user = user
-	for _, fn := range options {
-		if err := fn(c); err != nil {
-			return nil, err
-		}
-	}
 
 	if found, err := c.GetUserWithKeys(user); err != nil {
 		return nil, err
@@ -244,33 +282,36 @@ func NewClientFromConf(conf Config, clientConfig *corev1.ConfigMap, options ...C
 }
 
 // NewClientInDomainAndAccount returns a new client in the specified domain and account.
+// The passed client is used to look up a user of that account and is not modified.
 func NewClientInDomainAndAccount(c Client, domain string, account string, options ...ClientOption) (Client, error) {
 	user := &User{}
 	user.Domain.Path = domain
 	user.Account.Name = account
 
-	client := c.(*client)
-	oldUser := client.user
-	client.user = user
+	// The options and GetUserWithKeys write to the user of the client they run on, so the
+	// lookup runs on a copy of the passed client with a copy of its user.
+	lookup := *c.(*client)
+	caller := *lookup.user
+	lookup.user = user
 	for _, fn := range options {
-		if err := fn(client); err != nil {
+		if err := fn(&lookup); err != nil {
 			return nil, err
 		}
 	}
-	user = client.user
-	client.user = oldUser
+	lookup.user = &caller
 
-	if found, err := client.GetUserWithKeys(user); err != nil {
+	if found, err := lookup.GetUserWithKeys(user); err != nil {
 		return nil, err
 	} else if !found {
 		return nil, pkgerrors.Errorf(
 			"could not find sufficient user (with API keys) in domain/account %s/%s", domain, account)
 	}
-	client.config.APIKey = user.APIKey
-	client.config.SecretKey = user.SecretKey
-	client.user = user
 
-	return NewClientFromConf(client.config, nil)
+	conf := lookup.config
+	conf.APIKey = user.APIKey
+	conf.SecretKey = user.SecretKey
+
+	return NewClientFromConf(conf, nil, options...)
 }
 
 // NewClientFromCSAPIClient creates a client from a CloudStack-Go API client. Used only for testing.
