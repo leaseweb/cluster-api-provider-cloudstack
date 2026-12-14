@@ -108,6 +108,10 @@ var _ = Describe("Client", func() {
 	})
 
 	Context("NewClientFromConf", func() {
+		const (
+			projectA = "0a000000-0000-4000-8000-000000000001"
+			projectB = "0b000000-0000-4000-8000-000000000002"
+		)
 		clientConfig := &corev1.ConfigMap{}
 		cloud.NewAsyncClient = func(_, _, _ string, _ bool, _ ...cloudstack.ClientOption) *cloudstack.CloudStackClient {
 			return mockClient
@@ -150,6 +154,16 @@ var _ = Describe("Client", func() {
 				Apikey:    dummies.Apikey,
 				Secretkey: dummies.SecretKey,
 			}, nil).AnyTimes()
+
+			ps.EXPECT().NewListProjectsParams().DoAndReturn(func() *cloudstack.ListProjectsParams {
+				return &cloudstack.ListProjectsParams{}
+			}).AnyTimes()
+			ps.EXPECT().ListProjects(gomock.Any()).DoAndReturn(
+				func(p *cloudstack.ListProjectsParams) (*cloudstack.ListProjectsResponse, error) {
+					id, _ := p.GetId()
+
+					return &cloudstack.ListProjectsResponse{Count: 1, Projects: []*cloudstack.Project{{Id: id}}}, nil
+				}).AnyTimes()
 		})
 
 		It("Returns a new client", func() {
@@ -186,20 +200,6 @@ var _ = Describe("Client", func() {
 		})
 
 		It("Applies the options to a client served from the cache", func() {
-			const (
-				projectA = "0a000000-0000-4000-8000-000000000001"
-				projectB = "0b000000-0000-4000-8000-000000000002"
-			)
-			ps.EXPECT().NewListProjectsParams().DoAndReturn(func() *cloudstack.ListProjectsParams {
-				return &cloudstack.ListProjectsParams{}
-			}).AnyTimes()
-			ps.EXPECT().ListProjects(gomock.Any()).DoAndReturn(
-				func(p *cloudstack.ListProjectsParams) (*cloudstack.ListProjectsResponse, error) {
-					id, _ := p.GetId()
-
-					return &cloudstack.ListProjectsResponse{Count: 1, Projects: []*cloudstack.Project{{Id: id}}}, nil
-				}).AnyTimes()
-
 			config := cloud.Config{
 				APIUrl: "http://5.5.5.5",
 			}
@@ -210,6 +210,37 @@ var _ = Describe("Client", func() {
 
 			Ω(resultA.GetUser().Project.ID).Should(Equal(projectA))
 			Ω(resultB.GetUser().Project.ID).Should(Equal(projectB))
+		})
+
+		It("Applies the options to a client in another domain and account", func() {
+			config := cloud.Config{
+				APIUrl: "http://6.6.6.6",
+			}
+			base, err := cloud.NewClientFromConf(config, clientConfig)
+			Ω(err).ShouldNot(HaveOccurred())
+
+			result, err := cloud.NewClientInDomainAndAccount(
+				base, dummies.DomainPath, dummies.AccountName, cloud.WithProject(projectA))
+			Ω(err).ShouldNot(HaveOccurred())
+
+			Ω(result.GetUser().Project.ID).Should(Equal(projectA))
+		})
+
+		It("Does not modify the client passed to NewClientInDomainAndAccount", func() {
+			config := cloud.Config{
+				APIUrl: "http://7.7.7.7",
+			}
+			base, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject(projectA))
+			Ω(err).ShouldNot(HaveOccurred())
+			configBefore := base.GetConfig()
+			userBefore := *base.GetUser()
+
+			_, err = cloud.NewClientInDomainAndAccount(
+				base, dummies.DomainPath, dummies.AccountName, cloud.WithProject(projectB))
+			Ω(err).ShouldNot(HaveOccurred())
+
+			Ω(base.GetConfig()).Should(Equal(configBefore))
+			Ω(*base.GetUser()).Should(Equal(userBefore))
 		})
 	})
 })
