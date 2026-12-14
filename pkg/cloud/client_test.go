@@ -38,6 +38,7 @@ var _ = Describe("Client", func() {
 		us         *cloudstack.MockUserServiceIface
 		ds         *cloudstack.MockDomainServiceIface
 		as         *cloudstack.MockAccountServiceIface
+		ps         *cloudstack.MockProjectServiceIface
 	)
 
 	BeforeEach(func() {
@@ -46,6 +47,7 @@ var _ = Describe("Client", func() {
 		us = mockClient.User.(*cloudstack.MockUserServiceIface)
 		ds = mockClient.Domain.(*cloudstack.MockDomainServiceIface)
 		as = mockClient.Account.(*cloudstack.MockAccountServiceIface)
+		ps = mockClient.Project.(*cloudstack.MockProjectServiceIface)
 	})
 
 	AfterEach(func() {
@@ -169,6 +171,55 @@ var _ = Describe("Client", func() {
 			result1, _ := cloud.NewClientFromConf(config1, clientConfig)
 			result2, _ := cloud.NewClientFromConf(config2, clientConfig)
 			Ω(result1).ShouldNot(Equal(result2))
+		})
+
+		Context("with a project-id in the config", func() {
+			const (
+				configProject = "0c000000-0000-4000-8000-000000000003"
+				otherProject  = "0d000000-0000-4000-8000-000000000004"
+			)
+
+			BeforeEach(func() {
+				ps.EXPECT().NewListProjectsParams().DoAndReturn(func() *cloudstack.ListProjectsParams {
+					return &cloudstack.ListProjectsParams{}
+				}).AnyTimes()
+				ps.EXPECT().ListProjects(gomock.Any()).DoAndReturn(
+					func(p *cloudstack.ListProjectsParams) (*cloudstack.ListProjectsResponse, error) {
+						id, _ := p.GetId()
+
+						return &cloudstack.ListProjectsResponse{Count: 1, Projects: []*cloudstack.Project{{Id: id}}}, nil
+					}).AnyTimes()
+			})
+
+			It("Accepts WithProject for the same project", func() {
+				config := cloud.Config{APIUrl: "http://10.1.1.1", ProjectID: configProject}
+				result, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject(configProject))
+				Ω(err).ShouldNot(HaveOccurred())
+				Ω(result.GetUser().Project.ID).Should(Equal(configProject))
+			})
+
+			It("Returns an error for WithProject with a different project ID", func() {
+				config := cloud.Config{APIUrl: "http://10.1.1.2", ProjectID: configProject}
+				_, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject(otherProject))
+				Ω(err).Should(MatchError(And(ContainSubstring(otherProject), ContainSubstring(configProject))))
+			})
+
+			It("Returns an error for WithProject with the name of a different project", func() {
+				ps.EXPECT().GetProjectID("other-project").Return(otherProject, 1, nil)
+
+				config := cloud.Config{APIUrl: "http://10.1.1.3", ProjectID: configProject}
+				_, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject("other-project"))
+				Ω(err).Should(MatchError(And(ContainSubstring("other-project"), ContainSubstring(configProject))))
+			})
+
+			It("Accepts WithProject with the name of the same project", func() {
+				ps.EXPECT().GetProjectID("config-project").Return(configProject, 1, nil)
+
+				config := cloud.Config{APIUrl: "http://10.1.1.4", ProjectID: configProject}
+				result, err := cloud.NewClientFromConf(config, clientConfig, cloud.WithProject("config-project"))
+				Ω(err).ShouldNot(HaveOccurred())
+				Ω(result.GetUser().Project.ID).Should(Equal(configProject))
+			})
 		})
 
 		It("Returns a cached client for the same config", func() {
