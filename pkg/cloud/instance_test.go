@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 	pkgerrors "github.com/pkg/errors"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cluster-api-provider-cloudstack/pkg/cloud"
@@ -910,6 +911,82 @@ var _ = Describe("Instance", func() {
 			Ω(dummies.CSMachine1.Spec.DiskOffering).Should(BeNil())
 			Ω(client.DestroyVMInstance(dummies.CSMachine1)).
 				Should(Succeed())
+		})
+	})
+
+	Context("when reading the addresses of a VM instance", func() {
+		const (
+			nicIPv4 = "10.0.0.10"
+			nicIPv6 = "2001:db8::1c00:a1ff:fe00:2a"
+		)
+
+		It("reports the IPv4 and the IPv6 address of the default NIC, in that order", func() {
+			addresses, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{
+				Nic: []cloudstack.Nic{{Isdefault: true, Ipaddress: nicIPv4, Ip6address: nicIPv6}},
+			})
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				{Type: corev1.NodeInternalIP, Address: nicIPv6},
+			}))
+		})
+
+		It("reports only the IPv4 address on an IPv4-only network", func() {
+			addresses, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{
+				Nic: []cloudstack.Nic{{Isdefault: true, Ipaddress: nicIPv4}},
+			})
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+			}))
+		})
+
+		It("ignores NICs that are not the default", func() {
+			addresses, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{
+				Nic: []cloudstack.Nic{
+					{Isdefault: true, Ipaddress: nicIPv4, Ip6address: nicIPv6},
+					{Ipaddress: "10.0.0.20", Ip6address: "2001:db8::20"},
+				},
+			})
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				{Type: corev1.NodeInternalIP, Address: nicIPv6},
+			}))
+		})
+
+		It("returns an error for an instance without NICs", func() {
+			_, err := client.GetInstanceAddresses(&cloudstack.VirtualMachine{})
+			Ω(err).Should(HaveOccurred())
+		})
+
+		// ResolveVMInstanceDetails writes the addresses as well and runs on every reconcile.
+		It("keeps both addresses when resolving the details from the VM metrics", func() {
+			vms.EXPECT().GetVirtualMachinesMetricByID(*dummies.CSMachine1.Spec.InstanceID, gomock.Any()).
+				Return(&cloudstack.VirtualMachinesMetric{
+					Id:        *dummies.CSMachine1.Spec.InstanceID,
+					Ipaddress: nicIPv4,
+					State:     cloud.InstanceStateRunning,
+					Nic:       []cloudstack.Nic{{Isdefault: true, Ipaddress: nicIPv4, Ip6address: nicIPv6}},
+				}, 1, nil)
+			Ω(client.ResolveVMInstanceDetails(dummies.CSMachine1)).Should(Succeed())
+			Ω(dummies.CSMachine1.Status.Addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+				{Type: corev1.NodeInternalIP, Address: nicIPv6},
+			}))
+		})
+
+		It("falls back to the IPv4 address of the VM metrics when they carry no NICs", func() {
+			vms.EXPECT().GetVirtualMachinesMetricByID(*dummies.CSMachine1.Spec.InstanceID, gomock.Any()).
+				Return(&cloudstack.VirtualMachinesMetric{
+					Id:        *dummies.CSMachine1.Spec.InstanceID,
+					Ipaddress: nicIPv4,
+					State:     cloud.InstanceStateRunning,
+				}, 1, nil)
+			Ω(client.ResolveVMInstanceDetails(dummies.CSMachine1)).Should(Succeed())
+			Ω(dummies.CSMachine1.Status.Addresses).Should(Equal([]corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: nicIPv4},
+			}))
 		})
 	})
 })
